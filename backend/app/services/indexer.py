@@ -109,6 +109,7 @@ class IndexerService:
                 metadata={
                     "url": page["url"],
                     "title": page["title"],
+                    "site_id": page.get("site_id") or page.get("metadata", {}).get("site_id", ""),
                     "chunk_index": i,
                     "total_chunks": len(texts),
                     "source": page["url"],
