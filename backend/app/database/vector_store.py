@@ -16,6 +16,10 @@ from loguru import logger
 from app.config import settings
 
 
+def _redact_key(message: str) -> str:
+    return re.sub(r"([?&]key=)[^&\s'\"]+", r"\1REDACTED", message or "")
+
+
 class GeminiEmbeddings(Embeddings):
     """Embeddings client using Google's Gemini REST API (no HF dependency)."""
 
@@ -30,10 +34,17 @@ class GeminiEmbeddings(Embeddings):
             "model": self.model,
             "content": {"parts": [{"text": text}]},
         }
-        with httpx.Client(timeout=30.0) as client:
-            resp = client.post(url, params={"key": self.api_key}, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(url, params={"key": self.api_key}, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code if e.response is not None else "unknown"
+            raise RuntimeError(f"Gemini embeddings HTTP {status} for {self.model}") from None
+        except Exception as e:
+            raise RuntimeError(_redact_key(str(e))) from None
+
         values = data["embedding"]["values"]
         arr = np.asarray(values, dtype=np.float32)
         norm = np.linalg.norm(arr)
@@ -82,11 +93,15 @@ class VectorStore:
         self.index_path = os.path.join(settings.CHROMA_PERSIST_DIR, "faiss_index")
 
     def _build_embeddings(self) -> Embeddings:
-        provider = (getattr(settings, "EMBEDDINGS_PROVIDER", "") or "gemini").lower()
-        model_name = getattr(settings, "EMBEDDINGS_MODEL", "") or "gemini-embedding-001"
+        provider = (getattr(settings, "EMBEDDINGS_PROVIDER", "") or "hashing").lower().strip()
+        model_name = (getattr(settings, "EMBEDDINGS_MODEL", "") or "gemini-embedding-001").strip()
+
+        if provider == "hashing":
+            logger.info("Initializing HashingEmbeddings (no external API)")
+            return HashingEmbeddings()
 
         if provider == "gemini":
-            api_key = os.getenv("GEMINI_API_KEY") or getattr(settings, "GEMINI_API_KEY", None)
+            api_key = (os.getenv("GEMINI_API_KEY") or getattr(settings, "GEMINI_API_KEY", "") or "").strip()
             if api_key:
                 logger.info(f"Initializing Gemini embeddings: {model_name}")
                 return GeminiEmbeddings(model=model_name, api_key=api_key)
@@ -95,7 +110,7 @@ class VectorStore:
 
         if provider == "openai":
             from langchain_openai import OpenAIEmbeddings
-            api_key = os.getenv("OPENAI_API_KEY") or getattr(settings, "OPENAI_API_KEY", None)
+            api_key = (os.getenv("OPENAI_API_KEY") or getattr(settings, "OPENAI_API_KEY", "") or "").strip()
             if not api_key:
                 raise ValueError("OPENAI_API_KEY is required for OpenAI embeddings")
             logger.info(f"Initializing OpenAI embeddings: {model_name}")
@@ -120,7 +135,7 @@ class VectorStore:
                         allow_dangerous_deserialization=True,
                     )
                 except Exception as e:
-                    logger.warning(f"FAISS load mismatch ({e}); rebuilding fresh index")
+                    logger.warning(f"FAISS load mismatch ({_redact_key(str(e))}); rebuilding fresh index")
                     self._rebuild_index()
             else:
                 self._rebuild_index()
@@ -128,7 +143,7 @@ class VectorStore:
             self._initialized = True
             logger.info("Vector store initialized successfully")
         except Exception as e:
-            logger.error(f"Failed to initialize vector store: {e}")
+            logger.error(f"Failed to initialize vector store: {_redact_key(str(e))}")
             raise
 
     def _rebuild_index(self):
@@ -157,7 +172,7 @@ class VectorStore:
             logger.info(f"Added {len(documents)} documents to vector store")
             return ids
         except Exception as e:
-            logger.error(f"Failed to add documents: {e}")
+            logger.error(f"Failed to add documents: {_redact_key(str(e))}")
             raise
 
     def similarity_search(self, query: str, k: int = None, filter: Dict = None) -> List[Document]:
@@ -178,7 +193,7 @@ class VectorStore:
                 ]
             return results[:k]
         except Exception as e:
-            logger.error(f"Similarity search with score failed: {e}")
+            logger.error(f"Similarity search with score failed: {_redact_key(str(e))}")
             return []
 
     def delete_by_metadata(self, filter: Dict) -> bool:
