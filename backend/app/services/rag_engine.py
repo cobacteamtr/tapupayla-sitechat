@@ -30,15 +30,15 @@ def _truncate_text(text: str, max_chars: int) -> str:
 
 class RAGEngine:
     """RAG Engine with production-ready features."""
-    
+
     QA_MATCH_THRESHOLD = 0.85  # Confidence threshold for using Q&A pair directly
-    
+
     def __init__(self):
         self.ollama = get_ollama_service()
         self.vector_store = get_vector_store()
         self._qa_cache: Dict[str, List[Dict]] = {}  # Cache Q&A pairs by site_id
         self._qa_embeddings_cache: Dict[str, List[Tuple[str, List[float]]]] = {}  # Cache Q&A embeddings
-    
+
     async def _check_qa_match(
         self,
         query: str,
@@ -50,74 +50,74 @@ class RAGEngine:
         """
         if not site_id:
             return None
-        
+
         mongodb = await get_mongodb()
-        
+
         # Get Q&A pairs (use cache if available)
         if site_id not in self._qa_cache:
             qa_pairs = await mongodb.get_qa_for_rag(site_id)
             self._qa_cache[site_id] = qa_pairs
             # Clear embeddings cache when Q&A pairs change
             self._qa_embeddings_cache.pop(site_id, None)
-        
+
         qa_pairs = self._qa_cache.get(site_id, [])
-        
+
         if not qa_pairs:
             return None
-        
+
         try:
             # Get embeddings for Q&A questions if not cached
             if site_id not in self._qa_embeddings_cache:
                 embeddings_model = self.vector_store.embeddings
                 qa_embeddings = []
-                
+
                 for qa in qa_pairs:
                     question = qa.get("question", "")
                     embedding = embeddings_model.embed_query(question)
                     qa_embeddings.append((qa["id"], embedding))
-                
+
                 self._qa_embeddings_cache[site_id] = qa_embeddings
-            
+
             qa_embeddings = self._qa_embeddings_cache.get(site_id, [])
-            
+
             if not qa_embeddings:
                 return None
-            
+
             # Get query embedding
             embeddings_model = self.vector_store.embeddings
             query_embedding = embeddings_model.embed_query(query)
             query_embedding = np.array(query_embedding)
-            
+
             # Find best matching Q&A pair using cosine similarity
             best_match = None
             best_score = 0.0
-            
+
             for qa_id, qa_emb in qa_embeddings:
                 qa_emb_array = np.array(qa_emb)
-                
+
                 # Cosine similarity
                 dot_product = np.dot(query_embedding, qa_emb_array)
                 norm_product = np.linalg.norm(query_embedding) * np.linalg.norm(qa_emb_array)
-                
+
                 if norm_product > 0:
                     similarity = dot_product / norm_product
                 else:
                     similarity = 0.0
-                
+
                 if similarity > best_score:
                     best_score = similarity
                     best_match = next((qa for qa in qa_pairs if qa["id"] == qa_id), None)
-            
+
             if best_match and best_score >= self.QA_MATCH_THRESHOLD:
                 logger.info(f"Q&A match found: '{best_match['question'][:50]}...' with score {best_score:.3f}")
                 return best_match, best_score
-            
+
             return None
-            
+
         except Exception as e:
             logger.warning(f"Q&A matching error: {e}")
             return None
-    
+
     def invalidate_qa_cache(self, site_id: str = None):
         """Invalidate Q&A cache for a site or all sites."""
         if site_id:
@@ -126,7 +126,7 @@ class RAGEngine:
         else:
             self._qa_cache.clear()
             self._qa_embeddings_cache.clear()
-    
+
     async def chat(
         self,
         message: str,
@@ -137,19 +137,19 @@ class RAGEngine:
     ) -> ChatResponse:
         """
         Process a chat message and generate a response.
-        
+
         Args:
             message: User's message
             session_id: Conversation session ID
             user_id: Optional user ID for long-term memory
             site_id: Optional site ID to filter documents
             stream: Whether to stream the response
-        
+
         Returns:
             ChatResponse with answer, sources, and suggestions
         """
         mongodb = await get_mongodb()
-        
+
         # Get site URL filter and name if site_id provided
         site_url_filter = None
         site_name = None
@@ -158,8 +158,8 @@ class RAGEngine:
             if site:
                 site_url_filter = site.get("url", "").rstrip("/")
                 site_name = site.get("name") or site_url_filter.replace("https://", "").replace("http://", "")
-                logger.info(f"Filtering by site: {site_url_filter}")
-        
+                logger.info(f"Filtering by site_id={site_id}, url={site_url_filter}")
+
         try:
             # 1–3. Overlap I/O: history + Q&A match, and optionally vector retrieval (speculative prefetch).
             rewritten_query = message
@@ -169,7 +169,11 @@ class RAGEngine:
                 history, qa_match, retrieved_docs = await asyncio.gather(
                     mongodb.get_conversation_history(session_id),
                     self._check_qa_match(rewritten_query, site_id),
-                    self._retrieve_documents(rewritten_query, site_url_filter=site_url_filter),
+                    self._retrieve_documents(
+                        rewritten_query,
+                        site_url_filter=site_url_filter,
+                        site_id=site_id,
+                    ),
                 )
             else:
                 history, qa_match = await asyncio.gather(
@@ -181,7 +185,7 @@ class RAGEngine:
             if qa_match:
                 qa_pair, qa_score = qa_match
                 logger.info(f"Using Q&A pair response (score: {qa_score:.3f})")
-                
+
                 # Use Q&A pair directly
                 answer = qa_pair["answer"]
                 sources = [SourceDocument(
@@ -191,13 +195,13 @@ class RAGEngine:
                     relevance_score=qa_score
                 )]
                 confidence = min(0.98, qa_score + 0.05)
-                
+
                 # Increment Q&A use count
                 await mongodb.increment_qa_use_count(qa_pair["id"])
-                
+
                 # Follow-up suggestions are disabled to avoid an extra LLM call.
                 follow_ups = []
-                
+
                 # Save messages to history
                 await mongodb.save_message(
                     session_id=session_id,
@@ -212,7 +216,7 @@ class RAGEngine:
                     sources=[s.dict() for s in sources],
                     site_id=site_id
                 )
-                
+
                 return ChatResponse(
                     answer=answer,
                     sources=sources,
@@ -220,17 +224,21 @@ class RAGEngine:
                     follow_up_questions=follow_ups,
                     session_id=session_id
                 )
-            
+
             # 4. No Q&A match - use prefetched retrieval or fetch now
             if retrieved_docs is None:
-                retrieved_docs = await self._retrieve_documents(rewritten_query, site_url_filter=site_url_filter)
-            
+                retrieved_docs = await self._retrieve_documents(
+                    rewritten_query,
+                    site_url_filter=site_url_filter,
+                    site_id=site_id,
+                )
+
             # 5. Grade documents for relevance
             relevant_docs = await self._grade_documents(rewritten_query, retrieved_docs)
-            
+
             # 6. Build context from relevant docs
             context, sources = self._build_context(relevant_docs)
-            
+
             # 7. Generate response
             answer = await self._generate_response(
                 question=message,
@@ -239,13 +247,13 @@ class RAGEngine:
                 user_id=user_id,
                 site_name=site_name
             )
-            
+
             # 8. Follow-up suggestions are disabled to avoid an extra LLM call.
             follow_ups = []
-            
+
             # 9. Calculate confidence
             confidence = self._calculate_confidence(relevant_docs)
-            
+
             # 10. Save messages to history
             await mongodb.save_message(
                 session_id=session_id,
@@ -260,7 +268,7 @@ class RAGEngine:
                 sources=[s.dict() for s in sources],
                 site_id=site_id
             )
-            
+
             return ChatResponse(
                 answer=answer,
                 sources=sources,
@@ -268,11 +276,11 @@ class RAGEngine:
                 follow_up_questions=follow_ups,
                 session_id=session_id
             )
-            
+
         except Exception as e:
             logger.error(f"RAG engine error: {e}")
             raise
-    
+
     async def chat_stream(
         self,
         message: str,
@@ -295,7 +303,11 @@ class RAGEngine:
             rewritten_query = message
             history, retrieved_docs = await asyncio.gather(
                 mongodb.get_conversation_history(session_id),
-                self._retrieve_documents(rewritten_query, site_url_filter=site_url_filter),
+                self._retrieve_documents(
+                    rewritten_query,
+                    site_url_filter=site_url_filter,
+                    site_id=site_id,
+                ),
             )
             relevant_docs = await self._grade_documents(rewritten_query, retrieved_docs)
             context, sources = self._build_context(relevant_docs)
@@ -323,11 +335,11 @@ class RAGEngine:
                 sources=[s.dict() for s in sources],
                 site_id=site_id,
             )
-            
+
         except Exception as e:
             logger.error(f"Streaming error: {e}")
             yield f"\n\nError: {str(e)}"
-    
+
     async def _rewrite_query(
         self,
         query: str,
@@ -336,13 +348,13 @@ class RAGEngine:
         """Rewrite query with conversation context."""
         if not history:
             return query
-        
+
         # Format history
         history_text = "\n".join([
             f"{m['role'].title()}: {m['content'][:200]}"
             for m in history[-4:]  # Last 4 messages
         ])
-        
+
         prompt = f"""Given the conversation history and the user's new question, rewrite the question to be a standalone search query that captures the full context.
 
 Conversation history:
@@ -351,7 +363,7 @@ Conversation history:
 New question: {query}
 
 Rewritten search query (just the query, no explanation):"""
-        
+
         try:
             rewritten = await self.ollama.generate(
                 prompt,
@@ -362,7 +374,7 @@ Rewritten search query (just the query, no explanation):"""
         except Exception as e:
             logger.warning(f"Query rewriting failed: {e}")
             return query
-    
+
     async def _retrieve_documents(
         self,
         query: str,
@@ -385,10 +397,11 @@ Rewritten search query (just the query, no explanation):"""
                     meta = doc.metadata or {}
                     doc_site_id = meta.get("site_id")
                     doc_url = meta.get("url", "") or meta.get("source", "")
-                    # Match if site_id matches OR url starts with site URL
                     if sid and doc_site_id == sid:
                         filtered_results.append((doc, score))
-                    elif sf and doc_url.startswith(sf):
+                    elif not doc_site_id and sid and doc_url.startswith(f"doc://{sid}/"):
+                        filtered_results.append((doc, score))
+                    elif not doc_site_id and sf and doc_url.startswith(sf):
                         filtered_results.append((doc, score))
                 results = filtered_results
                 logger.info(
@@ -398,7 +411,7 @@ Rewritten search query (just the query, no explanation):"""
             return results[:k_val]
 
         return await asyncio.to_thread(_sync_retrieve)
-    
+
     async def _grade_documents(
         self,
         query: str,
@@ -407,9 +420,9 @@ Rewritten search query (just the query, no explanation):"""
         """Grade documents for relevance."""
         if not docs:
             return []
-        
+
         graded = []
-        
+
         for doc, score in docs:
             # Simple relevance check based on score threshold
             # Lower score = more relevant for Chroma
@@ -419,13 +432,13 @@ Rewritten search query (just the query, no explanation):"""
                 # Check if any query terms appear in document
                 query_terms = set(query.lower().split())
                 doc_text = doc.page_content.lower()
-                
+
                 overlap = sum(1 for term in query_terms if term in doc_text)
                 if overlap >= len(query_terms) * 0.3:  # 30% overlap
                     graded.append((doc, score))
-        
+
         return graded
-    
+
     def _build_context(
         self,
         docs: List[Tuple[Document, float]]
@@ -433,18 +446,16 @@ Rewritten search query (just the query, no explanation):"""
         """Build context string and source list from documents."""
         if not docs:
             return "", []
-        
+
         context_parts = []
         sources = []
         seen_urls = set()
-        
+
         chunk_limit = getattr(settings, "RAG_CONTEXT_CHUNK_MAX_CHARS", 900)
         for doc, score in docs:
             body = _truncate_text(doc.page_content, chunk_limit)
-            # Add to context
-            context_parts.append(f"[Source: {doc.metadata.get('title', 'Unknown')}]\n{body}")
-            
-            # Add to sources (deduplicate by URL)
+            context_parts.append(f"\n{body}")
+
             url = doc.metadata.get("url", "")
             if url and url not in seen_urls:
                 seen_urls.add(url)
@@ -452,12 +463,12 @@ Rewritten search query (just the query, no explanation):"""
                     url=url,
                     title=doc.metadata.get("title", "Unknown"),
                     content_preview=doc.page_content[:200] + "...",
-                    relevance_score=max(0, min(1, 1 - score / 2))  # Normalize score
+                    relevance_score=max(0, min(1, 1 - score / 2))
                 ))
-        
+
         context = "\n\n---\n\n".join(context_parts)
         return context, sources
-    
+
     def _get_system_prompt(self, site_name: str = None) -> str:
         site_desc = site_name if site_name else "this website"
         return (
@@ -467,7 +478,7 @@ Rewritten search query (just the query, no explanation):"""
             "If [Reference Information] is empty or does not contain the answer, say clearly that you don't have that specific information and offer to connect the user with support. "
             "Always reply in the same language as the user's question."
         )
-    
+
     def _build_prompt(
         self,
         question: str,
@@ -475,7 +486,6 @@ Rewritten search query (just the query, no explanation):"""
         history: List[Dict]
     ) -> str:
         """Build the full prompt with context and history."""
-        # Format history
         history_text = ""
         if history:
             hmax = getattr(settings, "CHAT_HISTORY_MAX_MESSAGES", 4)
@@ -485,18 +495,25 @@ Rewritten search query (just the query, no explanation):"""
                 for m in history[-hmax:]
             ])
             history_text = f"Previous conversation:\n{history_text}\n\n"
-        
-        prompt = f"""{history_text}[Reference Information]
-{context if context else "No specific information available."}
 
-[User's Question]
-{question}
+        reference_block = (
+            context
+            if context and context.strip()
+            else "NO_RELEVANT_DOCUMENTS_FOUND"
+        )
 
-[Instructions]
-Answer the user's question naturally and conversationally. Be brief by default; expand only if the question requires it. Do NOT mention "context", "provided information", or "knowledge base" in your response. Just answer as if you naturally know about this website."""
-        
-        return prompt
-    
+        return (
+            f"{history_text}[Reference Information]\n"
+            f"{reference_block}\n\n"
+            f"[User's Question]\n"
+            f"{question}\n\n"
+            "[Instructions]\n"
+            "Answer strictly from [Reference Information]. If [Reference Information] is "
+            "NO_RELEVANT_DOCUMENTS_FOUND or does not contain the answer, state clearly that you do not "
+            "have that information in the site's documents and do not invent or use generic dictionary "
+            "definitions. Reply in the user's language, keeping it concise."
+        )
+
     async def _generate_response(
         self,
         question: str,
@@ -508,14 +525,13 @@ Answer the user's question naturally and conversationally. Be brief by default; 
         """Generate the response using the LLM."""
         prompt = self._build_prompt(question, context, history)
         system_prompt = self._get_system_prompt(site_name)
-        
-        # Add user-specific context if available
+
         if user_id:
             mongodb = await get_mongodb()
             user_memory = await mongodb.get_user_memory(user_id)
             if user_memory:
                 system_prompt += f"\n\nUser preferences: {user_memory}"
-        
+
         response = await self.ollama.generate(
             prompt,
             system_prompt,
@@ -523,7 +539,7 @@ Answer the user's question naturally and conversationally. Be brief by default; 
             max_tokens=settings.LLM_MAX_TOKENS,
         )
         return response.strip()
-    
+
     async def _generate_follow_ups(
         self,
         question: str,
@@ -536,42 +552,38 @@ Question: {question}
 Answer: {answer[:500]}
 
 Return only the questions, one per line, no numbering:"""
-        
+
         try:
             response = await self.ollama.generate(
                 prompt,
                 temperature=0.7,
                 max_tokens=200
             )
-            
-            # Parse questions
+
             lines = response.strip().split("\n")
             questions = [
                 line.strip().strip("-").strip("•").strip()
                 for line in lines
                 if line.strip() and "?" in line
             ][:3]
-            
+
             return questions
         except Exception as e:
             logger.warning(f"Follow-up generation failed: {e}")
             return []
-    
+
     def _calculate_confidence(
         self,
         docs: List[Tuple[Document, float]]
     ) -> float:
         """Calculate confidence score based on document relevance."""
         if not docs:
-            return 0.3  # Low confidence with no sources
-        
-        # Average normalized scores
+            return 0.3
+
         scores = [max(0, min(1, 1 - score / 2)) for _, score in docs]
         avg_score = sum(scores) / len(scores)
-        
-        # Boost confidence if we have multiple sources
         source_bonus = min(0.2, len(docs) * 0.05)
-        
+
         return min(0.95, avg_score + source_bonus)
 
 
