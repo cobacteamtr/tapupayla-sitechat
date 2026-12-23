@@ -367,24 +367,33 @@ Rewritten search query (just the query, no explanation):"""
         self,
         query: str,
         k: int = None,
-        site_url_filter: str = None
+        site_url_filter: str = None,
+        site_id: str = None,
     ) -> List[Tuple[Document, float]]:
-        """Retrieve relevant documents using hybrid search (runs in a thread pool so it can overlap I/O)."""
+        """Retrieve relevant documents scoped by site_id first, then site_url."""
         k_val = k or settings.RETRIEVAL_K
-        oversample = max(1, getattr(settings, "RAG_RETRIEVAL_OVERSAMPLE", 2))
+        oversample = max(1, getattr(settings, "RAG_RETRIEVAL_OVERSAMPLE", 4))
         vs = self.vector_store
         sf = site_url_filter
+        sid = site_id
 
         def _sync_retrieve() -> List[Tuple[Document, float]]:
             results = vs.similarity_search_with_score(query, k=k_val * oversample)
-            if sf:
+            if sid or sf:
                 filtered_results = []
                 for doc, score in results:
-                    doc_url = doc.metadata.get("url", "") or doc.metadata.get("source", "")
-                    if doc_url.startswith(sf):
+                    meta = doc.metadata or {}
+                    doc_site_id = meta.get("site_id")
+                    doc_url = meta.get("url", "") or meta.get("source", "")
+                    # Match if site_id matches OR url starts with site URL
+                    if sid and doc_site_id == sid:
+                        filtered_results.append((doc, score))
+                    elif sf and doc_url.startswith(sf):
                         filtered_results.append((doc, score))
                 results = filtered_results
-                logger.info(f"Filtered to {len(results)} docs for site: {sf}")
+                logger.info(
+                    f"Filtered to {len(results)} docs for site_id={sid} / url={sf}"
+                )
             results.sort(key=lambda x: x[1])
             return results[:k_val]
 
@@ -450,13 +459,13 @@ Rewritten search query (just the query, no explanation):"""
         return context, sources
     
     def _get_system_prompt(self, site_name: str = None) -> str:
-        """Get the system prompt for the chatbot (kept compact for lower latency)."""
         site_desc = site_name if site_name else "this website"
         return (
-            f"You are a helpful assistant for {site_desc}. "
-            "Answer in plain language; default to a short reply (a few sentences) unless the user asks for steps, a list, or depth. "
-            "Never say phrases like \"based on the context\" or \"according to the provided information\". "
-            "If you lack information, say you're not sure. Use short paragraphs; bullets for lists."
+            f"You are the official assistant for {site_desc}. "
+            "Answer ONLY using the facts in [Reference Information]. "
+            "Do NOT use general knowledge or dictionary definitions when [Reference Information] lacks the answer. "
+            "If [Reference Information] is empty or does not contain the answer, say clearly that you don't have that specific information and offer to connect the user with support. "
+            "Always reply in the same language as the user's question."
         )
     
     def _build_prompt(
