@@ -223,13 +223,13 @@ async def list_documents(
     return {
         "documents": [
             {
-                "id": doc["doc_id"],
-                "filename": doc["filename"],
-                "file_type": doc["file_type"],
+                "id": doc.get("doc_id") or str(doc["_id"]),
+                "filename": doc.get("filename", "unknown"),
+                "file_type": doc.get("file_type", ""),
                 "word_count": doc.get("word_count", 0),
                 "chunks": doc.get("chunks_created", 0),
-                "status": doc["status"],
-                "uploaded_at": doc["uploaded_at"].isoformat() if doc.get("uploaded_at") else None
+                "status": doc.get("status", "unknown"),
+                "uploaded_at": doc["uploaded_at"].isoformat() if doc.get("uploaded_at") else None,
             }
             for doc in documents
         ],
