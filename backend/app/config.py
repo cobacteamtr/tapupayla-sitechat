@@ -31,7 +31,7 @@ class Settings(BaseSettings):
         "https://tapupayla.com,https://www.tapupayla.com"
     )
     CORS_ALLOW_CREDENTIALS: bool = True
-    CORS_ORIGIN_REGEX: str = r"^https?://127\.0\.0\.1(?::\d+)?$"
+    CORS_ORIGIN_REGEX: str = r"^https?://127\.0\.0.1(?::\d+)?$"
 
     TRUSTED_HOSTS: str = "localhost,127.0.0.1,sitechat-backend-zmlt.onrender.com"
 
@@ -185,3 +185,55 @@ class Settings(BaseSettings):
     CHAT_HISTORY_MAX_MESSAGES: int = 4
     CHAT_HISTORY_MESSAGE_MAX_CHARS: int = 350
     CHAT_SPECULATIVE_PREFETCH: bool = True
+
+    # ===========================================
+    # Crawler settings
+    # ===========================================
+    MAX_PAGES: int = 100
+    CRAWL_DELAY: float = 1.0
+
+    # ===========================================
+    # Rate limiting
+    # ===========================================
+    RATE_LIMIT_REQUESTS: int = 20
+    RATE_LIMIT_WINDOW: int = 60
+
+    # ===========================================
+    # Conversation settings
+    # ===========================================
+    CONVERSATION_WINDOW_SIZE: int = 10
+
+    # ===========================================
+    # Backward Compatibility Aliases
+    # ===========================================
+    @property
+    def MONGODB_URI(self) -> str:
+        return self.MONGODB_URL
+
+    @property
+    def MONGODB_DB_NAME(self) -> str:
+        return self.MONGODB_DB
+
+    @property
+    def SECRET_KEY(self) -> str:
+        return self.JWT_SECRET
+
+    @property
+    def OLLAMA_MODEL(self) -> str:
+        return self.LLM_MODEL
+
+    @property
+    def OLLAMA_EMBEDDING_MODEL(self) -> str:
+        return self.EMBEDDINGS_MODEL
+
+    class Config:
+        env_file = ".env"
+        extra = "allow"
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()
