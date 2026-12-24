@@ -2,13 +2,10 @@
 Configuration settings for the SiteChat Platform.
 Supports multiple providers for LLM, embeddings, vector store, database, storage, and cache.
 """
-import os
-import secrets
-from pydantic_settings import BaseSettings
-from pydantic import field_validator
 from functools import lru_cache
-from typing import Literal, Optional, List
+from typing import List, Literal, Optional
 from pydantic import Field
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
@@ -25,28 +22,20 @@ class Settings(BaseSettings):
     # ===========================================
     # Security Settings
     # ===========================================
-    # CORS - comma-separated list of allowed origins
     CORS_ORIGINS: str = (
         "http://localhost:3000,http://localhost:8000,http://127.0.0.1:8000,"
         "http://localhost:8015,http://127.0.0.1:8015,"
         "http://localhost:8012,http://127.0.0.1:8012,"
-        # Default HTTP port (80): browsers send Origin without an explicit port
         "http://127.0.0.1,http://localhost,"
         "https://cobac.com.tr,https://www.cobac.com.tr,"
         "https://tapupayla.com,https://www.tapupayla.com"
     )
     CORS_ALLOW_CREDENTIALS: bool = True
-    # Match loopback on any port (CORS Origin is exact; http://127.0.0.1 does not match :8012).
-    # Set to empty string in .env to disable.
     CORS_ORIGIN_REGEX: str = r"^https?://127\.0\.0\.1(?::\d+)?$"
 
-    # Trusted hosts for production
     TRUSTED_HOSTS: str = "localhost,127.0.0.1,sitechat-backend-zmlt.onrender.com"
 
-    # Security headers
     ENABLE_SECURITY_HEADERS: bool = True
-    # Full Content-Security-Policy for non-API HTML (/, /app, static pages). Empty = omit CSP header.
-    # Configure in .env — see .env.example.
     CONTENT_SECURITY_POLICY: str = ""
 
     @property
@@ -79,16 +68,17 @@ class Settings(BaseSettings):
     # ===========================================
     # LLM Provider Configuration
     # ===========================================
-    LLM_PROVIDER: Literal["ollama", "openai", "anthropic", "azure", "groq", "gemini"] = "gemini"
-    LLM_MODEL: str = "gemini-2.5-flash"
+    LLM_PROVIDER: Literal["ollama", "openai", "anthropic", "azure", "groq", "gemini", "grok"] = "groq"
+    LLM_MODEL: str = "openai/gpt-oss-120b"
     LLM_TEMPERATURE: float = 0.2
     LLM_MAX_TOKENS: int = 1000
-    # Ollama: cap context window for faster attention (omit by setting 0 or use model default if unset)
     OLLAMA_NUM_CTX: int = 4096
 
-    # Provider-specific API keys
+    # Provider-specific API keys & endpoints
     GEMINI_API_KEY: Optional[str] = None
     GROQ_API_KEY: Optional[str] = None
+    GROK_API_KEY: Optional[str] = None
+    GROK_BASE_URL: str = "https://api.x.ai/v1"
     OPENAI_API_KEY: Optional[str] = None
     ANTHROPIC_API_KEY: Optional[str] = None
     AZURE_OPENAI_ENDPOINT: Optional[str] = None
@@ -99,27 +89,23 @@ class Settings(BaseSettings):
     # ===========================================
     # Embeddings Provider Configuration
     # ===========================================
-    EMBEDDINGS_PROVIDER: Literal["ollama", "openai", "huggingface", "gemini"] = "gemini"
-    EMBEDDINGS_MODEL: str = "gemini-embedding-001"
+    EMBEDDINGS_PROVIDER: Literal["ollama", "openai", "huggingface", "gemini", "hashing"] = "hashing"
+    EMBEDDINGS_MODEL: str = "hashing"
 
     # ===========================================
     # Vector Store Provider Configuration
     # ===========================================
     VECTOR_STORE_PROVIDER: Literal["faiss", "chroma", "pinecone", "qdrant"] = "faiss"
 
-    # FAISS settings
     FAISS_INDEX_PATH: str = "./data/faiss_index"
 
-    # Chroma settings
     CHROMA_PERSIST_DIR: str = "./data/chroma_db"
     CHROMA_COLLECTION_NAME: str = "sitechat_docs"
 
-    # Pinecone settings
     PINECONE_API_KEY: Optional[str] = None
     PINECONE_INDEX: Optional[str] = None
     PINECONE_ENVIRONMENT: Optional[str] = None
 
-    # Qdrant settings
     QDRANT_URL: Optional[str] = None
     QDRANT_API_KEY: Optional[str] = None
     QDRANT_COLLECTION: str = "sitechat"
@@ -129,11 +115,9 @@ class Settings(BaseSettings):
     # ===========================================
     DATABASE_PROVIDER: Literal["mongodb", "postgresql"] = "mongodb"
 
-    # MongoDB settings
     MONGODB_URL: str = "mongodb://localhost:27017"
     MONGODB_DB: str = "SiteChat"
 
-    # PostgreSQL settings
     POSTGRESQL_URL: Optional[str] = None
 
     # ===========================================
@@ -141,16 +125,13 @@ class Settings(BaseSettings):
     # ===========================================
     STORAGE_PROVIDER: Literal["local", "s3", "gcs"] = "local"
 
-    # Local storage settings
     LOCAL_STORAGE_PATH: str = "./data/uploads"
 
-    # S3 settings
     S3_BUCKET: Optional[str] = None
     S3_REGION: Optional[str] = None
     S3_ACCESS_KEY: Optional[str] = None
     S3_SECRET_KEY: Optional[str] = None
 
-    # GCS settings
     GCS_BUCKET: Optional[str] = None
     GCS_CREDENTIALS_PATH: Optional[str] = None
 
@@ -159,9 +140,8 @@ class Settings(BaseSettings):
     # ===========================================
     CACHE_PROVIDER: Literal["memory", "redis"] = "memory"
 
-    # Redis settings
     REDIS_URL: Optional[str] = None
-    CACHE_TTL: int = 300  # Default TTL in seconds
+    CACHE_TTL: int = 300
 
     # ===========================================
     # Auth settings
@@ -170,18 +150,14 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_HOURS: int = 24
 
-    # Admin credentials (created on first run if no admin exists)
-    # Set ADMIN_PASSWORD to empty string to disable auto-creation
     ADMIN_EMAIL: str = "admin@example.com"
     ADMIN_PASSWORD: str = ""
 
-    # Password policy
     MIN_PASSWORD_LENGTH: int = 8
     REQUIRE_PASSWORD_COMPLEXITY: bool = True
 
     @property
     def is_jwt_secret_secure(self) -> bool:
-        """Check if JWT secret is properly configured."""
         insecure_defaults = [
             "your-super-secret-key-change-in-production",
             "CHANGE-THIS-SECRET-IN-PRODUCTION",
@@ -196,7 +172,6 @@ class Settings(BaseSettings):
 
     @property
     def is_production(self) -> bool:
-        """Check if running in production mode."""
         return self.ENVIRONMENT == "production" and not self.DEBUG
 
     # ===========================================
@@ -204,72 +179,8 @@ class Settings(BaseSettings):
     # ===========================================
     CHUNK_SIZE: int = 1000
     CHUNK_OVERLAP: int = 200
-    # Fewer chunks = less prompt text = faster LLM (raise for richer answers)
     RETRIEVAL_K: int = 3
-    # Vector search returns k * oversample candidates before grading (2 = faster than 4)
     RAG_RETRIEVAL_OVERSAMPLE: int = 2
-    # Max characters per retrieved chunk in the chat prompt (lower = faster)
     RAG_CONTEXT_CHUNK_MAX_CHARS: int = 900
-    # Recent messages included in prompt; each message truncated for speed
     CHAT_HISTORY_MAX_MESSAGES: int = 4
-    CHAT_HISTORY_MESSAGE_MAX_CHARS: int = 350
-    # When true, load history, Q&A check, and vector retrieval in parallel (faster RAG path).
-    # Set false if Q&A hits are common and you want to skip wasted retrieval work.
-    CHAT_SPECULATIVE_PREFETCH: bool = True
-
-    # ===========================================
-    # Crawler settings
-    # ===========================================
-    MAX_PAGES: int = 100
-    CRAWL_DELAY: float = 1.0
-
-    # ===========================================
-    # Rate limiting
-    # ===========================================
-    RATE_LIMIT_REQUESTS: int = 20
-    RATE_LIMIT_WINDOW: int = 60
-
-    # ===========================================
-    # Conversation settings
-    # ===========================================
-    CONVERSATION_WINDOW_SIZE: int = 10
-
-    # ===========================================
-    # Backward Compatibility Aliases
-    # ===========================================
-    @property
-    def MONGODB_URI(self) -> str:
-        """Backward compatibility alias for MONGODB_URL."""
-        return self.MONGODB_URL
-
-    @property
-    def MONGODB_DB_NAME(self) -> str:
-        """Backward compatibility alias for MONGODB_DB."""
-        return self.MONGODB_DB
-
-    @property
-    def SECRET_KEY(self) -> str:
-        """Backward compatibility alias for JWT_SECRET."""
-        return self.JWT_SECRET
-
-    @property
-    def OLLAMA_MODEL(self) -> str:
-        """Backward compatibility alias for LLM_MODEL."""
-        return self.LLM_MODEL
-
-    @property
-    def OLLAMA_EMBEDDING_MODEL(self) -> str:
-        """Backward compatibility alias for EMBEDDINGS_MODEL."""
-        return self.EMBEDDINGS_MODEL
-
-    class Config:
-        env_file = ".env"
-        extra = "allow"
-
-
-@lru_cache()
-def get_settings() -> Settings:
-    return Settings()
-
-
-settings = get_settings()
+    CHAT_HISTORY_MESSAGE_
