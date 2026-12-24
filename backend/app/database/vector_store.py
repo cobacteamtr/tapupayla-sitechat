@@ -1,16 +1,17 @@
 """
 Vector store operations using FAISS with non-HuggingFace embeddings.
-Supported providers: gemini, openai, hashing (fallback).
+Supported providers: hashing (default), gemini, openai.
 """
 import hashlib
 import os
 import re
-from typing import List, Dict, Optional
-import numpy as np
+import shutil
+from typing import Dict, List, Optional, Tuple
 import httpx
+import numpy as np
+from langchain_community.vectorstores import FAISS
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
-from langchain_community.vectorstores import FAISS
 from loguru import logger
 
 from app.config import settings
@@ -24,7 +25,8 @@ class GeminiEmbeddings(Embeddings):
     """Embeddings client using Google's Gemini REST API (no HF dependency)."""
 
     def __init__(self, model: str, api_key: str):
-        self.model = model if model.startswith("models/") else f"models/{model}"
+        clean_model = (model or "gemini-embedding-001").strip()
+        self.model = clean_model if clean_model.startswith("models/") else f"models/{clean_model}"
         self.api_key = api_key
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -60,17 +62,26 @@ class GeminiEmbeddings(Embeddings):
 
 
 class HashingEmbeddings(Embeddings):
-    """Zero-dependency fallback embeddings for Turkish/English keyword+n-gram matching."""
+    """Zero-dependency local embeddings with word + char n-gram hashing for Turkish/English."""
 
-    def __init__(self, dim: int = 384):
+    def __init__(self, dim: int = 768):
         self.dim = dim
+
+    def _add_feature(self, vec: np.ndarray, feature: str, weight: float = 1.0) -> None:
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
+        idx = int.from_bytes(digest, "little") % self.dim
+        sign = 1.0 if (digest[-1] & 1) == 0 else -1.0
+        vec[idx] += sign * weight
 
     def _embed_one(self, text: str) -> List[float]:
         vec = np.zeros(self.dim, dtype=np.float32)
-        tokens = re.findall(r"\w+", (text or "").lower())
+        normalized = (text or "").lower()
+        tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
         for tok in tokens:
-            h = int(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).hexdigest(), 16)
-            vec[h % self.dim] += 1.0
+            self._add_feature(vec, f"w:{tok}", weight=1.5)
+            if len(tok) >= 4:
+                for i in range(len(tok) - 2):
+                    self._add_feature(vec, f"c:{tok[i:i+3]}", weight=0.4)
         norm = np.linalg.norm(vec)
         if norm > 0:
             vec = vec / norm
@@ -84,7 +95,7 @@ class HashingEmbeddings(Embeddings):
 
 
 class VectorStore:
-    """FAISS vector store with Gemini/OpenAI/Hashing embeddings."""
+    """FAISS vector store backed by HashingEmbeddings, Gemini, or OpenAI."""
 
     def __init__(self):
         self.embeddings: Optional[Embeddings] = None
@@ -94,30 +105,37 @@ class VectorStore:
 
     def _build_embeddings(self) -> Embeddings:
         provider = (getattr(settings, "EMBEDDINGS_PROVIDER", "") or "hashing").lower().strip()
-        model_name = (getattr(settings, "EMBEDDINGS_MODEL", "") or "gemini-embedding-001").strip()
+        model_name = (getattr(settings, "EMBEDDINGS_MODEL", "") or "hashing").strip()
 
         if provider == "hashing":
-            logger.info("Initializing HashingEmbeddings (no external API)")
-            return HashingEmbeddings()
+            logger.info("Initializing HashingEmbeddings (zero external API)")
+            return HashingEmbeddings(dim=768)
 
         if provider == "gemini":
             api_key = (os.getenv("GEMINI_API_KEY") or getattr(settings, "GEMINI_API_KEY", "") or "").strip()
             if api_key:
-                logger.info(f"Initializing Gemini embeddings: {model_name}")
-                return GeminiEmbeddings(model=model_name, api_key=api_key)
+                gemini_model = model_name if model_name.startswith("gemini-") else "gemini-embedding-001"
+                logger.info(f"Initializing Gemini embeddings: {gemini_model}")
+                return GeminiEmbeddings(model=gemini_model, api_key=api_key)
             logger.warning("GEMINI_API_KEY missing; falling back to HashingEmbeddings")
-            return HashingEmbeddings()
+            return HashingEmbeddings(dim=768)
 
         if provider == "openai":
             from langchain_openai import OpenAIEmbeddings
             api_key = (os.getenv("OPENAI_API_KEY") or getattr(settings, "OPENAI_API_KEY", "") or "").strip()
             if not api_key:
                 raise ValueError("OPENAI_API_KEY is required for OpenAI embeddings")
-            logger.info(f"Initializing OpenAI embeddings: {model_name}")
-            return OpenAIEmbeddings(model=model_name, api_key=api_key)
+            openai_model = model_name if model_name != "hashing" else "text-embedding-3-small"
+            logger.info(f"Initializing OpenAI embeddings: {openai_model}")
+            return OpenAIEmbeddings(model=openai_model, api_key=api_key)
 
-        logger.warning(f"Embeddings provider '{provider}' not supported without HF; using HashingEmbeddings")
-        return HashingEmbeddings()
+        logger.warning(f"Embeddings provider '{provider}' falling back to HashingEmbeddings")
+        return HashingEmbeddings(dim=768)
+
+    def _expected_dim(self) -> Optional[int]:
+        if isinstance(self.embeddings, HashingEmbeddings):
+            return self.embeddings.dim
+        return None
 
     def initialize(self):
         if self._initialized:
@@ -129,11 +147,19 @@ class VectorStore:
             if os.path.exists(self.index_path):
                 logger.info("Loading existing FAISS index...")
                 try:
-                    self.vector_store = FAISS.load_local(
+                    loaded = FAISS.load_local(
                         self.index_path,
                         self.embeddings,
                         allow_dangerous_deserialization=True,
                     )
+                    expected = self._expected_dim()
+                    if expected is not None and loaded.index.d != expected:
+                        logger.warning(
+                            f"FAISS dimension mismatch (index={loaded.index.d}, expected={expected}); rebuilding"
+                        )
+                        self._rebuild_index()
+                    else:
+                        self.vector_store = loaded
                 except Exception as e:
                     logger.warning(f"FAISS load mismatch ({_redact_key(str(e))}); rebuilding fresh index")
                     self._rebuild_index()
@@ -147,7 +173,6 @@ class VectorStore:
             raise
 
     def _rebuild_index(self):
-        import shutil
         if os.path.exists(self.index_path):
             shutil.rmtree(self.index_path, ignore_errors=True)
         self.vector_store = FAISS.from_texts(
@@ -178,7 +203,12 @@ class VectorStore:
     def similarity_search(self, query: str, k: int = None, filter: Dict = None) -> List[Document]:
         return [doc for doc, _ in self.similarity_search_with_score(query, k=k, filter=filter)]
 
-    def similarity_search_with_score(self, query: str, k: int = None, filter: Dict = None) -> List[tuple]:
+    def similarity_search_with_score(
+        self,
+        query: str,
+        k: int = None,
+        filter: Dict = None,
+    ) -> List[Tuple[Document, float]]:
         if not self._initialized:
             self.initialize()
         k = k or settings.RETRIEVAL_K
