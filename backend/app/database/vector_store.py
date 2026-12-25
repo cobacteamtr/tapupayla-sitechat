@@ -16,9 +16,29 @@ from loguru import logger
 
 from app.config import settings
 
+TR_FOLD = str.maketrans("çğıİöşüÇĞÖŞÜ", "cgiiosucgosu")
+
+
+def _fold_turkish(text: str) -> str:
+    return (text or "").lower().translate(TR_FOLD)
+
 
 def _redact_key(message: str) -> str:
     return re.sub(r"([?&]key=)[^&\s'\"]+", r"\1REDACTED", message or "")
+
+
+def _metadata_matches_filter(metadata: Dict, flt: Dict) -> bool:
+    if not flt:
+        return True
+    meta = metadata or {}
+    for key, value in flt.items():
+        if key == "site_id":
+            actual = meta.get("site_id", meta.get("siteId"))
+        else:
+            actual = meta.get(key)
+        if actual is None or str(actual) != str(value):
+            return False
+    return True
 
 
 class GeminiEmbeddings(Embeddings):
@@ -62,7 +82,7 @@ class GeminiEmbeddings(Embeddings):
 
 
 class HashingEmbeddings(Embeddings):
-    """Zero-dependency local embeddings with word + char n-gram hashing for Turkish/English."""
+    """Zero-dependency local embeddings with Turkish folding + word + char n-gram hashing."""
 
     def __init__(self, dim: int = 768):
         self.dim = dim
@@ -75,7 +95,7 @@ class HashingEmbeddings(Embeddings):
 
     def _embed_one(self, text: str) -> List[float]:
         vec = np.zeros(self.dim, dtype=np.float32)
-        normalized = (text or "").lower()
+        normalized = _fold_turkish(text)
         tokens = re.findall(r"\w+", normalized, flags=re.UNICODE)
         for tok in tokens:
             self._add_feature(vec, f"w:{tok}", weight=1.5)
@@ -212,14 +232,15 @@ class VectorStore:
         if not self._initialized:
             self.initialize()
         k = k or settings.RETRIEVAL_K
-        fetch_k = k * 4 if filter else k
+        total = self.vector_store.index.ntotal if self.vector_store else 0
+        fetch_k = min(max(k * 8, 24), total) if (filter and total > 0) else k
         try:
             results = self.vector_store.similarity_search_with_score(query, k=fetch_k)
             if filter:
                 results = [
                     (doc, score)
                     for doc, score in results
-                    if all(doc.metadata.get(key) == value for key, value in filter.items())
+                    if _metadata_matches_filter(doc.metadata, filter)
                 ]
             return results[:k]
         except Exception as e:
