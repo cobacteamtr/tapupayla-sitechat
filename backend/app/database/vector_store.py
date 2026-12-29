@@ -157,12 +157,67 @@ class VectorStore:
             return self.embeddings.dim
         return None
 
+    def _get_mongo_db(self):
+        try:
+            from app.database import mongodb as mongo_mod
+            if hasattr(mongo_mod, "get_database"):
+                return mongo_mod.get_database()
+            if hasattr(mongo_mod, "db") and mongo_mod.db is not None:
+                return mongo_mod.db
+        except Exception as e:
+            logger.debug(f"MongoDB helper unavailable during VectorStore init: {e}")
+        return None
+
+    def _rehydrate_from_mongodb_if_empty(self) -> int:
+        """Rebuild FAISS vectors from stored MongoDB chunks if local index is empty."""
+        db = self._get_mongo_db()
+        if db is None:
+            return 0
+
+        docs_to_add: List[Document] = []
+        try:
+            for col_name in ("document_chunks", "chunks", "documents"):
+                col = db[col_name]
+                cursor = col.find({}, limit=5000)
+                for row in cursor:
+                    text = (
+                        row.get("text")
+                        or row.get("content")
+                        or row.get("chunk_text")
+                        or row.get("page_content")
+                        or ""
+                    )
+                    if not isinstance(text, str) or not text.strip():
+                        continue
+                    meta = dict(row.get("metadata") or {})
+                    if "site_id" not in meta and row.get("site_id"):
+                        meta["site_id"] = str(row["site_id"])
+                    if "doc_id" not in meta and row.get("doc_id"):
+                        meta["doc_id"] = str(row["doc_id"])
+                    if "filename" not in meta and row.get("filename"):
+                        meta["filename"] = str(row["filename"])
+                    docs_to_add.append(Document(page_content=text.strip(), metadata=meta))
+                if docs_to_add:
+                    logger.info(f"Rehydrating FAISS from MongoDB '{col_name}' ({len(docs_to_add)} chunks)")
+                    break
+        except Exception as e:
+            logger.warning(f"MongoDB FAISS rehydration skipped: {_redact_key(str(e))}")
+            return 0
+
+        if not docs_to_add or self.vector_store is None:
+            return 0
+
+        self.vector_store.add_documents(docs_to_add)
+        self._save_index()
+        return len(docs_to_add)
+
     def initialize(self):
         if self._initialized:
             return
         try:
             os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
             self.embeddings = self._build_embeddings()
+            rebuilt = False
 
             if os.path.exists(self.index_path):
                 logger.info("Loading existing FAISS index...")
@@ -178,16 +233,26 @@ class VectorStore:
                             f"FAISS dimension mismatch (index={loaded.index.d}, expected={expected}); rebuilding"
                         )
                         self._rebuild_index()
+                        rebuilt = True
                     else:
                         self.vector_store = loaded
                 except Exception as e:
                     logger.warning(f"FAISS load mismatch ({_redact_key(str(e))}); rebuilding fresh index")
                     self._rebuild_index()
+                    rebuilt = True
             else:
                 self._rebuild_index()
+                rebuilt = True
+
+            current_total = self.vector_store.index.ntotal if self.vector_store else 0
+            if rebuilt or current_total <= 1:
+                restored = self._rehydrate_from_mongodb_if_empty()
+                if restored:
+                    logger.info(f"FAISS rehydrated with {restored} chunks from MongoDB")
 
             self._initialized = True
-            logger.info("Vector store initialized successfully")
+            final_total = self.vector_store.index.ntotal if self.vector_store else 0
+            logger.info(f"Vector store initialized successfully (ntotal={final_total})")
         except Exception as e:
             logger.error(f"Failed to initialize vector store: {_redact_key(str(e))}")
             raise
