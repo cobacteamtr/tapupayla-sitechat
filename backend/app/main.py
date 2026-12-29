@@ -91,8 +91,20 @@ async def lifespan(app: FastAPI):
         mongodb = await get_mongodb()
         logger.info("MongoDB connected")
         
-        get_vector_store()
+        vs = get_vector_store()
         logger.info("Vector store initialized")
+
+        # Rehydrate FAISS on cold starts if ephemeral disk only has the seed doc
+        try:
+            stats = vs.get_collection_stats()
+            if stats.get("count", 0) <= 1:
+                from app.services.indexer import get_indexer_service
+                logger.info("FAISS index empty on startup; rehydrating from MongoDB...")
+                indexer = get_indexer_service()
+                reindex_stats = await indexer.reindex_all()
+                logger.info(f"Rehydration complete: {reindex_stats}")
+        except Exception as rehydrate_err:
+            logger.warning(f"Startup FAISS rehydration skipped: {rehydrate_err}")
         
         auth_service = AuthService(mongodb)
         await auth_service.ensure_admin_exists()
