@@ -31,7 +31,7 @@ def _truncate_text(text: str, max_chars: int) -> str:
 class RAGEngine:
     """RAG Engine with production-ready features."""
 
-    QA_MATCH_THRESHOLD = 0.85  # Confidence threshold for using Q&A pair directly
+    QA_MATCH_THRESHOLD = 0.65  # Confidence threshold for using Q&A pair directly
 
     def __init__(self):
         self.ollama = get_ollama_service()
@@ -46,11 +46,134 @@ class RAGEngine:
     ) -> Optional[Tuple[Dict, float]]:
         """
         Check if there's a matching Q&A pair for the query.
-        Returns the best matching Q&A pair and its similarity score if above threshold.
+        Checks exact/folded alias matches first, then cosine similarity over
+        question + aliases. Returns (qa_pair, score) if above threshold.
         """
-        if not site_id:
+        if not site_id or not query or not query.strip():
             return None
 
+        tr_fold = str.maketrans("çğıİöşüÇĞÖŞÜ", "cgiiosucgosu")
+
+        def _normalize(text: str) -> str:
+            folded = (text or "").lower().translate(tr_fold)
+            return re.sub(r"[^\w\s]", " ", folded)
+
+        def _normalize_compact(text: str) -> str:
+            return re.sub(r"\s+", " ", _normalize(text)).strip()
+
+        mongodb = await get_mongodb()
+
+        # Get Q&A pairs (use cache if available)
+        if site_id not in self._qa_cache:
+            qa_pairs = await mongodb.get_qa_for_rag(site_id)
+            self._qa_cache[site_id] = qa_pairs
+            self._qa_embeddings_cache.pop(site_id, None)
+
+        qa_pairs = self._qa_cache.get(site_id, [])
+        if not qa_pairs:
+            return None
+
+        norm_query = _normalize_compact(query)
+        query_tokens = set(norm_query.split())
+
+        # 1. Fast exact / folded match against question and aliases
+        for qa in qa_pairs:
+            candidates = [qa.get("question", "")]
+            aliases = qa.get("aliases") or []
+            if isinstance(aliases, list):
+                candidates.extend(aliases)
+
+            for cand in candidates:
+                if not isinstance(cand, str) or not cand.strip():
+                    continue
+                norm_cand = _normalize_compact(cand)
+                if norm_cand == norm_query:
+                    logger.info(f"Q&A exact/folded match: '{cand}' -> '{qa.get('question', '')[:50]}'")
+                    return qa, 1.0
+
+        # 2. Token-overlap boost for short typos (e.g. "tapupayle nedir")
+        best_overlap_qa = None
+        best_overlap_score = 0.0
+        if len(query_tokens) >= 2:
+            for qa in qa_pairs:
+                candidates = [qa.get("question", "")] + list(qa.get("aliases") or [])
+                for cand in candidates:
+                    if not isinstance(cand, str) or not cand.strip():
+                        continue
+                    cand_tokens = set(_normalize_compact(cand).split())
+                    if not cand_tokens:
+                        continue
+                    overlap = len(query_tokens & cand_tokens) / max(len(query_tokens), len(cand_tokens))
+                    if overlap > best_overlap_score:
+                        best_overlap_score = overlap
+                        best_overlap_qa = qa
+
+            if best_overlap_qa and best_overlap_score >= 0.8:
+                logger.info(
+                    f"Q&A token match: '{best_overlap_qa.get('question', '')[:50]}...' (score={best_overlap_score:.3f})"
+                )
+                return best_overlap_qa, best_overlap_score
+
+        # 3. Cosine similarity fallback over question + aliases
+        try:
+            embeddings_model = getattr(self.vector_store, "embeddings", None)
+            if embeddings_model is None:
+                return None
+
+            qa_by_key: Dict[str, Dict] = {}
+            for idx, qa in enumerate(qa_pairs):
+                key = str(qa.get("id") or qa.get("_id") or f"qa_{idx}")
+                qa_by_key[key] = qa
+
+            if site_id not in self._qa_embeddings_cache:
+                qa_embeddings: List[Tuple[str, List[float]]] = []
+                for key, qa in qa_by_key.items():
+                    candidates = [qa.get("question", "")]
+                    aliases = qa.get("aliases") or []
+                    if isinstance(aliases, list):
+                        candidates.extend(aliases)
+
+                    for cand in candidates:
+                        if not isinstance(cand, str) or not cand.strip():
+                            continue
+                        emb = embeddings_model.embed_query(cand)
+                        qa_embeddings.append((key, emb))
+
+                self._qa_embeddings_cache[site_id] = qa_embeddings
+
+            qa_embeddings = self._qa_embeddings_cache.get(site_id, [])
+            if not qa_embeddings:
+                return None
+
+            query_emb = np.asarray(embeddings_model.embed_query(query), dtype=np.float32)
+            query_norm = np.linalg.norm(query_emb)
+            if query_norm == 0:
+                return None
+
+            best_match = None
+            best_score = 0.0
+
+            for key, qa_emb in qa_embeddings:
+                emb_arr = np.asarray(qa_emb, dtype=np.float32)
+                denom = query_norm * np.linalg.norm(emb_arr)
+                if denom <= 0:
+                    continue
+                similarity = float(np.dot(query_emb, emb_arr) / denom)
+                if similarity > best_score:
+                    best_score = similarity
+                    best_match = qa_by_key.get(key)
+
+            if best_match and best_score >= self.QA_MATCH_THRESHOLD:
+                logger.info(
+                    f"Q&A embedding match: '{best_match.get('question', '')[:50]}...' (score={best_score:.3f})"
+                )
+                return best_match, best_score
+
+            return None
+
+        except Exception as e:
+            logger.warning(f"Q&A matching error: {e}")
+            return None
         mongodb = await get_mongodb()
 
         # Get Q&A pairs (use cache if available)
