@@ -97,6 +97,7 @@ async def upload_documents(
             doc_id = str(uuid.uuid4())[:12]
             
             # Save document metadata to MongoDB
+            # Save document metadata + full text to MongoDB (for FAISS cold-start rehydration)
             doc_record = {
                 "doc_id": doc_id,
                 "site_id": site_id,
@@ -104,6 +105,7 @@ async def upload_documents(
                 "file_type": result['file_type'],
                 "word_count": result['word_count'],
                 "char_count": result['char_count'],
+                "text": result['text'],  # <-- ADD THIS LINE
                 "metadata": result['metadata'],
                 "status": "processing",
                 "uploaded_at": datetime.utcnow(),
