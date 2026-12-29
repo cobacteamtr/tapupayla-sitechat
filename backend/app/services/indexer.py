@@ -59,7 +59,7 @@ class IndexerService:
                 await mongodb.save_page(
                     url=page["url"],
                     title=page["title"],
-                    content=page["content"][:1000],  # Store preview
+                    content=page["content"],  # <-- remove [:1000]
                     chunk_count=len(chunks),
                     metadata=page.get("metadata", {})
                 )
