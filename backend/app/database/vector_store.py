@@ -36,10 +36,14 @@ DEFAULT_QA_PAIRS: List[Dict[str, Any]] = [
             "tapupayla ne demek",
             "tapupaylas nedir",
             "tapupayle nedir",
+            "tapuapayla nedir",
             "tapupayladan bahseder misin",
             "tapupayladan bahset",
             "tapupayla hakkinda bilgi",
             "tapupayla nedir anlatir misin",
+            "tapupayla yi aciklar misin",
+            "tapupaylayi aciklar misin",
+            "tapuapaylanin sistemini aciklar misin",
             "sistemi aciklar misin",
             "sistemi aciklarmisin",
             "biz kimiz",
@@ -88,6 +92,86 @@ DEFAULT_QA_PAIRS: List[Dict[str, Any]] = [
             "تقاسم تكلفة شراء العقارات السياحية والاستثمارية بين عدة مشترين "
             "مع تسجيل الحصص وتحديد فترات الاستخدام وتوزيع المصاريف المتغيرة "
             "وفق الأنظمة المحلية."
+        ),
+    },
+    {
+        "id": "qa-tapupayla-contact-tr-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "İletişim bilgileri nedir?",
+        "aliases": [
+            "iletisim",
+            "iletisim bilgileri",
+            "iletisim bilgileri verir misin",
+            "iletisim bilgilerini verir misin",
+            "size nasil ulasabilirim",
+            "nasil ulasabilirim",
+            "telefon numarasi",
+            "whatsapp numarasi",
+            "e posta",
+            "eposta",
+            "email",
+            "adresiniz",
+            "ofis adresi",
+            "destek ekibi",
+        ],
+        "answer": (
+            "TapuPayla iletişim bilgileri:\n"
+            f"- WhatsApp: {DEFAULT_CONTACT_WHATSAPP}\n"
+            f"- Telefon: {DEFAULT_CONTACT_PHONE}\n"
+            f"- E-posta: {DEFAULT_CONTACT_EMAIL}\n"
+            "- Çalışma Saatleri: 08.00 – 22.00\n"
+            "- Ofis Adresi: CoBAC WorkSpace, Rüstem Paşa, Ragıp Gümüşpala Cd. No:29, 34116 Fatih/İstanbul\n"
+            "- Resmi Web Sitesi: https://tapupayla.com"
+        ),
+    },
+    {
+        "id": "qa-tapupayla-contact-en-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "What is the contact information?",
+        "aliases": [
+            "contact",
+            "contact info",
+            "contact information",
+            "can i get the contact information",
+            "cani i get the contact information",
+            "how to contact",
+            "phone number",
+            "email address",
+            "whatsapp",
+            "office address",
+        ],
+        "answer": (
+            "TapuPayla contact information:\n"
+            f"- WhatsApp: {DEFAULT_CONTACT_WHATSAPP}\n"
+            f"- Phone: {DEFAULT_CONTACT_PHONE}\n"
+            f"- Email: {DEFAULT_CONTACT_EMAIL}\n"
+            "- Working Hours: 08:00 – 22:00\n"
+            "- Office Address: CoBAC WorkSpace, Rüstem Paşa, Ragıp Gümüşpala Cd. No:29, 34116 Fatih/İstanbul\n"
+            "- Website: https://tapupayla.com"
+        ),
+    },
+    {
+        "id": "qa-tapupayla-contact-ar-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "ما هي معلومات التواصل؟",
+        "aliases": [
+            "معلومات التواصل",
+            "رقم الهاتف",
+            "واتساب",
+            "البريد الالكتروني",
+            "العنوان",
+            "كيف اتواصل معكم",
+        ],
+        "answer": (
+            "معلومات التواصل مع TapuPayla:\n"
+            f"- واتساب: {DEFAULT_CONTACT_WHATSAPP}\n"
+            f"- الهاتف: {DEFAULT_CONTACT_PHONE}\n"
+            f"- البريد الإلكتروني: {DEFAULT_CONTACT_EMAIL}\n"
+            "- ساعات العمل: 08:00 – 22:00\n"
+            "- الموقع الرسمي: https://tapupayla.com"
         ),
     },
 ]
@@ -150,9 +234,9 @@ def is_tapupayla_query(query: str) -> bool:
         token in folded
         for token in (
             "tapupayla",
+            "tapuapayla",
             "tapupaylas",
             "tapupayle",
-            "تابو بايلا",
             "تابو بايلا",
         )
     )
@@ -450,6 +534,7 @@ class VectorStore:
             phrase in folded
             for phrase in (
                 "tapupayla nedir",
+                "tapuapayla nedir",
                 "tapupayladan bahset",
                 "tapupayladan bahseder",
                 "what is tapupayla",
@@ -460,6 +545,20 @@ class VectorStore:
                 f"{query} ortak mulkiyet kullanim organizasyonu modeli "
                 "tatil yatirim gayrimenkul tapu tescil"
             )
+        if any(
+            phrase in folded
+            for phrase in (
+                "iletisim",
+                "contact",
+                "telefon",
+                "whatsapp",
+                "e posta",
+                "eposta",
+                "email",
+                "adres",
+            )
+        ):
+            return f"{query} iletisim telefon whatsapp e-posta adres info@tapupayla.com"
         return query
 
     def similarity_search_with_score(
