@@ -3,10 +3,12 @@ Vector store operations using FAISS with non-HuggingFace embeddings.
 Supported providers: hashing (default), gemini, openai.
 """
 import hashlib
+import html
 import os
 import re
 import shutil
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
 import httpx
 import numpy as np
 from langchain_community.vectorstores import FAISS
@@ -17,10 +19,164 @@ from loguru import logger
 from app.config import settings
 
 TR_FOLD = str.maketrans("çğıİöşüÇĞÖŞÜ", "cgiiosucgosu")
+ALLOWED_WEBSITE_HOSTS = {"tapupayla.com", "www.tapupayla.com"}
+DEFAULT_CONTACT_PHONE = "0216 561 1 561"
+DEFAULT_CONTACT_WHATSAPP = "+90 537 616 8469"
+DEFAULT_CONTACT_EMAIL = "info@tapupayla.com"
+
+# Built-in fallback Q&A entries (can be merged with MongoDB qa_pairs in rag_engine.py)
+DEFAULT_QA_PAIRS: List[Dict[str, Any]] = [
+    {
+        "id": "qa-tapupayla-overview-tr-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "TapuPayla nedir?",
+        "aliases": [
+            "tapupayla nedir",
+            "tapupayla ne demek",
+            "tapupaylas nedir",
+            "tapupayle nedir",
+            "tapupayladan bahseder misin",
+            "tapupayladan bahset",
+            "tapupayla hakkinda bilgi",
+            "tapupayla nedir anlatir misin",
+            "sistemi aciklar misin",
+            "sistemi aciklarmisin",
+            "biz kimiz",
+        ],
+        "answer": (
+            "TapuPayla, tatil ve yatırım amaçlı gayrimenkullerin edinim maliyetini "
+            "birden çok alıcı arasında paylaştıran ortak mülkiyet ve kullanım "
+            "organizasyonu modelidir. Tam taşınmaz bedeli yerine belirli bir payın "
+            "bedeli ödenir, paylar tapuda tescil edilir ve kullanım dönemleri ile "
+            "değişken giderler sözleşme ve mevzuata göre belirlenir. İlk uygulama "
+            "odak noktası Kuzey Kıbrıs olmakla birlikte Orta Doğu, Akdeniz, Amerika "
+            "ve diğer tatil destinasyonları hedeflenir."
+        ),
+    },
+    {
+        "id": "qa-tapupayla-overview-en-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "What is TapuPayla?",
+        "aliases": [
+            "what is tapupayla",
+            "tell me about tapupayla",
+            "explain tapupayla",
+            "how does tapupayla work",
+        ],
+        "answer": (
+            "TapuPayla is a shared-ownership and usage organization model that splits "
+            "the acquisition cost of vacation and investment real estate across "
+            "multiple buyers, with registered shares, defined usage periods, and "
+            "usage-based variable expenses subject to local law."
+        ),
+    },
+    {
+        "id": "qa-tapupayla-overview-ar-001",
+        "site_id": "6aef384a5764a4928998882c",
+        "is_active": True,
+        "question": "ما هي منصة تابو بايلا؟",
+        "aliases": [
+            "ما هو tapupayla",
+            "ما هي tapupayla",
+            "ما هي تابو بايلا",
+            "عرفني عن tapupayla",
+        ],
+        "answer": (
+            "تابو بايلا (TapuPayla) هي نموذج ملكية مشتركة وتنظيم استخدام يتيح "
+            "تقاسم تكلفة شراء العقارات السياحية والاستثمارية بين عدة مشترين "
+            "مع تسجيل الحصص وتحديد فترات الاستخدام وتوزيع المصاريف المتغيرة "
+            "وفق الأنظمة المحلية."
+        ),
+    },
+]
 
 
 def _fold_turkish(text: str) -> str:
     return (text or "").lower().translate(TR_FOLD)
+
+
+def _normalize_qa_text(text: str) -> str:
+    folded = _fold_turkish(text)
+    cleaned = re.sub(r"[^\w\s\u0600-\u06FF]", " ", folded, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def match_qa_pair(
+    query: str,
+    site_id: Optional[str] = None,
+    extra_qa_pairs: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Match a query against MongoDB/caller qa_pairs first, then DEFAULT_QA_PAIRS.
+    Returns the matched QA dict or None.
+    """
+    norm_query = _normalize_qa_text(query)
+    if not norm_query:
+        return None
+
+    candidates: List[Dict[str, Any]] = []
+    if extra_qa_pairs:
+        candidates.extend(extra_qa_pairs)
+    candidates.extend(DEFAULT_QA_PAIRS)
+
+    for qa in candidates:
+        if qa.get("is_active") is False or qa.get("active") is False:
+            continue
+        qa_site = qa.get("site_id") or qa.get("siteId")
+        if site_id and qa_site and str(qa_site) != str(site_id):
+            continue
+
+        phrases = [qa.get("question", "")]
+        aliases = qa.get("aliases") or []
+        if isinstance(aliases, list):
+            phrases.extend(aliases)
+
+        for phrase in phrases:
+            norm_phrase = _normalize_qa_text(str(phrase))
+            if not norm_phrase:
+                continue
+            if norm_query == norm_phrase or (
+                len(norm_phrase) >= 8 and norm_phrase in norm_query
+            ):
+                return qa
+    return None
+
+
+def is_tapupayla_query(query: str) -> bool:
+    folded = _fold_turkish(query)
+    return any(
+        token in folded
+        for token in (
+            "tapupayla",
+            "tapupaylas",
+            "tapupayle",
+            "تابو بايلا",
+            "تابو بايلا",
+        )
+    )
+
+
+def format_no_info_with_contact(query: str = "") -> str:
+    folded = _fold_turkish(query)
+    if any(ch in query for ch in "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"):
+        return (
+            "عذراً، لا تتوفر معلومات حول هذا السؤال في نظامنا أو موقعنا الإلكتروني. "
+            f"يرجى التواصل معنا عبر الهاتف: {DEFAULT_CONTACT_PHONE} "
+            f"أو البريد الإلكتروني: {DEFAULT_CONTACT_EMAIL}."
+        )
+    if re.search(r"\b(what|who|where|when|how|tell me)\b", folded):
+        return (
+            "Sorry, there is no information regarding this question in our system or website. "
+            f"Please contact us by phone at {DEFAULT_CONTACT_PHONE} "
+            f"or by email at {DEFAULT_CONTACT_EMAIL}."
+        )
+    return (
+        "Maalesef, bu soruya ilişkin sistemimizde veya web sitemizde bilgi bulunmamaktadır. "
+        f"Lütfen bizimle telefon ({DEFAULT_CONTACT_PHONE}) veya "
+        f"e-posta ({DEFAULT_CONTACT_EMAIL}) üzerinden iletişime geçin."
+    )
 
 
 def _redact_key(message: str) -> str:
@@ -288,6 +444,24 @@ class VectorStore:
     def similarity_search(self, query: str, k: int = None, filter: Dict = None) -> List[Document]:
         return [doc for doc, _ in self.similarity_search_with_score(query, k=k, filter=filter)]
 
+    def _expand_query_for_hashing(self, query: str) -> str:
+        folded = _fold_turkish(query).strip()
+        if any(
+            phrase in folded
+            for phrase in (
+                "tapupayla nedir",
+                "tapupayladan bahset",
+                "tapupayladan bahseder",
+                "what is tapupayla",
+                "tell me about tapupayla",
+            )
+        ):
+            return (
+                f"{query} ortak mulkiyet kullanim organizasyonu modeli "
+                "tatil yatirim gayrimenkul tapu tescil"
+            )
+        return query
+
     def similarity_search_with_score(
         self,
         query: str,
@@ -299,8 +473,13 @@ class VectorStore:
         k = k or settings.RETRIEVAL_K
         total = self.vector_store.index.ntotal if self.vector_store else 0
         fetch_k = min(max(k * 8, 24), total) if (filter and total > 0) else k
+        search_query = (
+            self._expand_query_for_hashing(query)
+            if isinstance(self.embeddings, HashingEmbeddings)
+            else query
+        )
         try:
-            results = self.vector_store.similarity_search_with_score(query, k=fetch_k)
+            results = self.vector_store.similarity_search_with_score(search_query, k=fetch_k)
             if filter:
                 results = [
                     (doc, score)
@@ -311,6 +490,80 @@ class VectorStore:
         except Exception as e:
             logger.error(f"Similarity search with score failed: {_redact_key(str(e))}")
             return []
+
+    def search_tapupayla_website_fallback(
+        self,
+        query: str,
+        max_pages: int = 4,
+        timeout: float = 8.0,
+    ) -> List[Document]:
+        """
+        Best-effort fallback search across allowed tapupayla.com pages when
+        vector retrieval has no answer. Returns matched Document snippets or [].
+        """
+        q_tokens = [
+            t
+            for t in re.findall(r"\w+", _fold_turkish(query), flags=re.UNICODE)
+            if len(t) >= 3 and t not in {"nedir", "nasil", "mi", "misin", "what", "the", "and"}
+        ]
+        seed_urls = [
+            "https://tapupayla.com/",
+            "https://tapupayla.com/hakkimizda/",
+            "https://tapupayla.com/iletisim/",
+            "https://tapupayla.com/gayrimenkuller/",
+        ]
+        visited = set()
+        queue = list(seed_urls)
+        hits: List[Tuple[int, Document]] = []
+
+        headers = {"User-Agent": "SiteChat-TapuPayla-Bot/1.0"}
+        try:
+            with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
+                while queue and len(visited) < max_pages:
+                    url = queue.pop(0)
+                    if url in visited:
+                        continue
+                    parsed = urlparse(url)
+                    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_WEBSITE_HOSTS:
+                        continue
+                    visited.add(url)
+
+                    resp = client.get(url)
+                    if resp.status_code in (301, 302, 307, 308):
+                        loc = resp.headers.get("location", "")
+                        next_url = urljoin(url, loc)
+                        next_host = urlparse(next_url).hostname
+                        if next_host in ALLOWED_WEBSITE_HOSTS and next_url not in visited:
+                            queue.append(next_url)
+                        continue
+                    if resp.status_code != 200:
+                        continue
+
+                    raw_html = resp.text
+                    text = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_html, flags=re.S | re.I)
+                    text = re.sub(r"<[^>]+>", " ", text)
+                    text = re.sub(r"\s+", " ", html.unescape(text)).strip()
+                    folded_text = _fold_turkish(text)
+
+                    score = sum(folded_text.count(tok) for tok in q_tokens)
+                    if "tapupayla" in folded_text:
+                        score += 2
+                    if score > 0:
+                        snippet = text[:1800]
+                        hits.append(
+                            (
+                                score,
+                                Document(
+                                    page_content=snippet,
+                                    metadata={"source": url, "fallback": "tapupayla_website"},
+                                ),
+                            )
+                        )
+        except Exception as e:
+            logger.warning(f"tapupayla.com fallback search skipped: {_redact_key(str(e))}")
+
+        hits.sort(key=lambda item: item[0], reverse=True)
+        return [doc for _, doc in hits[:3]]
 
     def delete_by_metadata(self, filter: Dict) -> bool:
         if not self._initialized:
