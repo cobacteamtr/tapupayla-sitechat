@@ -1,25 +1,50 @@
 """
 RAG Engine with all best practices:
 - Hybrid search (semantic + keyword)
-- Query rewriting
+- Query rewriting & affirmation handling
 - Document grading
 - Conversation memory
 - Structured output
 - Source citations
-- Q&A pair matching for trained responses
+- Q&A pair matching (MongoDB + built-in TapuPayla defaults)
+- Live tapupayla.com fallback + contact-info guarantee
 """
 import asyncio
 import re
 from typing import List, Dict, Optional, Tuple, AsyncGenerator
-from datetime import datetime
 from langchain_core.documents import Document
 from loguru import logger
 import numpy as np
 
 from app.config import settings
 from app.database import get_mongodb, get_vector_store
+from app.database.vector_store import (
+    DEFAULT_CONTACT_EMAIL,
+    DEFAULT_CONTACT_PHONE,
+    DEFAULT_CONTACT_WHATSAPP,
+    format_no_info_with_contact,
+    is_tapupayla_query,
+    match_qa_pair,
+)
 from app.services.ollama import get_ollama_service
 from app.models.schemas import ChatResponse, SourceDocument
+
+
+AFFIRMATIVES = {
+    "evet", "yes", "olur", "tabii", "tabi", "tamam",
+    "lutfen", "lütfen", "sure", "ok", "okay", "نعم", "أجل", "موافق",
+}
+
+NO_INFO_MARKERS = (
+    "bulunmamaktadır",
+    "bulunmamaktadir",
+    "bilgi yok",
+    "bilgiye sahip değilim",
+    "no information",
+    "don't have that information",
+    "do not have that information",
+    "لا تتوفر معلومات",
+)
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -37,61 +62,84 @@ class RAGEngine:
         self.ollama = get_ollama_service()
         self.vector_store = get_vector_store()
         self._qa_cache: Dict[str, List[Dict]] = {}  # Cache Q&A pairs by site_id
-        self._qa_embeddings_cache: Dict[str, List[Tuple[str, List[float]]]] = {}  # Cache Q&A embeddings
+        self._qa_embeddings_cache: Dict[str, List[Tuple[str, List[float]]]] = {}
+
+    def _is_contact_affirmation(self, message: str, history: List[Dict]) -> bool:
+        cleaned = (message or "").strip().lower().rstrip("!.?،,")
+        if cleaned not in AFFIRMATIVES or not history:
+            return False
+        last_bot = next(
+            (m.get("content", "").lower() for m in reversed(history) if m.get("role") == "assistant"),
+            "",
+        )
+        return any(k in last_bot for k in ("iletişim", "iletisim", "destek", "contact", "support", "تواصل"))
+
+    def _format_contact_response(self, message: str) -> str:
+        if any(ch in (message or "") for ch in "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"):
+            return (
+                "بالتأكيد، يمكنك التواصل معنا عبر القنوات التالية:\n"
+                f"- واتساب: {DEFAULT_CONTACT_WHATSAPP}\n"
+                f"- الهاتف: {DEFAULT_CONTACT_PHONE}\n"
+                f"- البريد الإلكتروني: {DEFAULT_CONTACT_EMAIL}\n"
+                "- الموقع الرسمي: https://tapupayla.com"
+            )
+        return (
+            "Tabii, size yardımcı olabilmemiz için aşağıdaki iletişim kanallarını kullanabilirsiniz:\n"
+            f"- WhatsApp: {DEFAULT_CONTACT_WHATSAPP}\n"
+            f"- Telefon: {DEFAULT_CONTACT_PHONE}\n"
+            f"- E-posta: {DEFAULT_CONTACT_EMAIL}\n"
+            "- Çalışma Saatleri: 08.00 – 22.00\n"
+            "- Ofis Adresi: CoBAC WorkSpace, Rüstem Paşa, Ragıp Gümüşpala Cd. No:29, 34116 Fatih/İstanbul\n"
+            "- Resmi Web Sitesi: https://tapupayla.com"
+        )
+
+    def _answer_looks_like_no_info(self, answer: str) -> bool:
+        low = (answer or "").lower()
+        return any(marker in low for marker in NO_INFO_MARKERS)
 
     async def _check_qa_match(
         self,
         query: str,
-        site_id: str
+        site_id: str,
     ) -> Optional[Tuple[Dict, float]]:
         """
         Check if there's a matching Q&A pair for the query.
-        Checks exact/folded alias matches first, then cosine similarity over
-        question + aliases. Returns (qa_pair, score) if above threshold.
+        1. Exact / folded alias match across MongoDB qa_pairs + DEFAULT_QA_PAIRS
+        2. Token-overlap boost for short typos (e.g. "tapupayle nedir")
+        3. Cosine similarity fallback over question + aliases
         """
-        if not site_id or not query or not query.strip():
+        if not query or not query.strip():
             return None
 
         tr_fold = str.maketrans("çğıİöşüÇĞÖŞÜ", "cgiiosucgosu")
 
-        def _normalize(text: str) -> str:
-            folded = (text or "").lower().translate(tr_fold)
-            return re.sub(r"[^\w\s]", " ", folded)
-
         def _normalize_compact(text: str) -> str:
-            return re.sub(r"\s+", " ", _normalize(text)).strip()
+            folded = (text or "").lower().translate(tr_fold)
+            cleaned = re.sub(r"[^\w\s\u0600-\u06FF]", " ", folded, flags=re.UNICODE)
+            return re.sub(r"\s+", " ", cleaned).strip()
 
-        mongodb = await get_mongodb()
+        qa_pairs: List[Dict] = []
+        if site_id:
+            mongodb = await get_mongodb()
+            if site_id not in self._qa_cache:
+                fetched = await mongodb.get_qa_for_rag(site_id)
+                self._qa_cache[site_id] = fetched or []
+                self._qa_embeddings_cache.pop(site_id, None)
+            qa_pairs = self._qa_cache.get(site_id, [])
 
-        # Get Q&A pairs (use cache if available)
-        if site_id not in self._qa_cache:
-            qa_pairs = await mongodb.get_qa_for_rag(site_id)
-            self._qa_cache[site_id] = qa_pairs
-            self._qa_embeddings_cache.pop(site_id, None)
+        # 1. Shared fast matcher (checks MongoDB qa_pairs first, then DEFAULT_QA_PAIRS)
+        direct_hit = match_qa_pair(query, site_id=site_id, extra_qa_pairs=qa_pairs)
+        if direct_hit:
+            logger.info(f"Q&A direct/default match: '{direct_hit.get('question', '')[:50]}'")
+            return direct_hit, 1.0
 
-        qa_pairs = self._qa_cache.get(site_id, [])
-        if not qa_pairs:
+        if not qa_pairs or not site_id:
             return None
 
         norm_query = _normalize_compact(query)
         query_tokens = set(norm_query.split())
 
-        # 1. Fast exact / folded match against question and aliases
-        for qa in qa_pairs:
-            candidates = [qa.get("question", "")]
-            aliases = qa.get("aliases") or []
-            if isinstance(aliases, list):
-                candidates.extend(aliases)
-
-            for cand in candidates:
-                if not isinstance(cand, str) or not cand.strip():
-                    continue
-                norm_cand = _normalize_compact(cand)
-                if norm_cand == norm_query:
-                    logger.info(f"Q&A exact/folded match: '{cand}' -> '{qa.get('question', '')[:50]}'")
-                    return qa, 1.0
-
-        # 2. Token-overlap boost for short typos (e.g. "tapupayle nedir")
+        # 2. Token-overlap boost for short typos
         best_overlap_qa = None
         best_overlap_score = 0.0
         if len(query_tokens) >= 2:
@@ -174,72 +222,6 @@ class RAGEngine:
         except Exception as e:
             logger.warning(f"Q&A matching error: {e}")
             return None
-        mongodb = await get_mongodb()
-
-        # Get Q&A pairs (use cache if available)
-        if site_id not in self._qa_cache:
-            qa_pairs = await mongodb.get_qa_for_rag(site_id)
-            self._qa_cache[site_id] = qa_pairs
-            # Clear embeddings cache when Q&A pairs change
-            self._qa_embeddings_cache.pop(site_id, None)
-
-        qa_pairs = self._qa_cache.get(site_id, [])
-
-        if not qa_pairs:
-            return None
-
-        try:
-            # Get embeddings for Q&A questions if not cached
-            if site_id not in self._qa_embeddings_cache:
-                embeddings_model = self.vector_store.embeddings
-                qa_embeddings = []
-
-                for qa in qa_pairs:
-                    question = qa.get("question", "")
-                    embedding = embeddings_model.embed_query(question)
-                    qa_embeddings.append((qa["id"], embedding))
-
-                self._qa_embeddings_cache[site_id] = qa_embeddings
-
-            qa_embeddings = self._qa_embeddings_cache.get(site_id, [])
-
-            if not qa_embeddings:
-                return None
-
-            # Get query embedding
-            embeddings_model = self.vector_store.embeddings
-            query_embedding = embeddings_model.embed_query(query)
-            query_embedding = np.array(query_embedding)
-
-            # Find best matching Q&A pair using cosine similarity
-            best_match = None
-            best_score = 0.0
-
-            for qa_id, qa_emb in qa_embeddings:
-                qa_emb_array = np.array(qa_emb)
-
-                # Cosine similarity
-                dot_product = np.dot(query_embedding, qa_emb_array)
-                norm_product = np.linalg.norm(query_embedding) * np.linalg.norm(qa_emb_array)
-
-                if norm_product > 0:
-                    similarity = dot_product / norm_product
-                else:
-                    similarity = 0.0
-
-                if similarity > best_score:
-                    best_score = similarity
-                    best_match = next((qa for qa in qa_pairs if qa["id"] == qa_id), None)
-
-            if best_match and best_score >= self.QA_MATCH_THRESHOLD:
-                logger.info(f"Q&A match found: '{best_match['question'][:50]}...' with score {best_score:.3f}")
-                return best_match, best_score
-
-            return None
-
-        except Exception as e:
-            logger.warning(f"Q&A matching error: {e}")
-            return None
 
     def invalidate_qa_cache(self, site_id: str = None):
         """Invalidate Q&A cache for a site or all sites."""
@@ -256,24 +238,10 @@ class RAGEngine:
         session_id: str,
         user_id: str = None,
         site_id: str = None,
-        stream: bool = False
+        stream: bool = False,
     ) -> ChatResponse:
-        """
-        Process a chat message and generate a response.
-
-        Args:
-            message: User's message
-            session_id: Conversation session ID
-            user_id: Optional user ID for long-term memory
-            site_id: Optional site ID to filter documents
-            stream: Whether to stream the response
-
-        Returns:
-            ChatResponse with answer, sources, and suggestions
-        """
         mongodb = await get_mongodb()
 
-        # Get site URL filter and name if site_id provided
         site_url_filter = None
         site_name = None
         if site_id:
@@ -284,7 +252,6 @@ class RAGEngine:
                 logger.info(f"Filtering by site_id={site_id}, url={site_url_filter}")
 
         try:
-            # 1–3. Overlap I/O: history + Q&A match, and optionally vector retrieval (speculative prefetch).
             rewritten_query = message
             prefetch = getattr(settings, "CHAT_SPECULATIVE_PREFETCH", True)
 
@@ -305,50 +272,72 @@ class RAGEngine:
                 )
                 retrieved_docs = None
 
-            if qa_match:
-                qa_pair, qa_score = qa_match
-                logger.info(f"Using Q&A pair response (score: {qa_score:.3f})")
-
-                # Use Q&A pair directly
-                answer = qa_pair["answer"]
-                sources = [SourceDocument(
-                    url=f"qa://{qa_pair['id']}",
-                    title="Trained Q&A Response",
-                    content_preview=qa_pair["question"][:200],
-                    relevance_score=qa_score
-                )]
-                confidence = min(0.98, qa_score + 0.05)
-
-                # Increment Q&A use count
-                await mongodb.increment_qa_use_count(qa_pair["id"])
-
-                # Follow-up suggestions are disabled to avoid an extra LLM call.
-                follow_ups = []
-
-                # Save messages to history
-                await mongodb.save_message(
-                    session_id=session_id,
-                    role="user",
-                    content=message,
-                    site_id=site_id
-                )
+            # Handle short affirmations ("evet", "yes", "tamam") after support offers
+            if self._is_contact_affirmation(message, history):
+                answer = self._format_contact_response(message)
+                sources = [
+                    SourceDocument(
+                        url="https://tapupayla.com/iletisim/",
+                        title="İletişim",
+                        content_preview=f"Telefon: {DEFAULT_CONTACT_PHONE} | E-posta: {DEFAULT_CONTACT_EMAIL}",
+                        relevance_score=1.0,
+                    )
+                ]
+                await mongodb.save_message(session_id=session_id, role="user", content=message, site_id=site_id)
                 await mongodb.save_message(
                     session_id=session_id,
                     role="assistant",
                     content=answer,
                     sources=[s.dict() for s in sources],
-                    site_id=site_id
+                    site_id=site_id,
+                )
+                return ChatResponse(
+                    answer=answer,
+                    sources=sources,
+                    confidence=0.98,
+                    follow_up_questions=[],
+                    session_id=session_id,
+                )
+
+            if qa_match:
+                qa_pair, qa_score = qa_match
+                logger.info(f"Using Q&A pair response (score: {qa_score:.3f})")
+
+                answer = qa_pair["answer"]
+                qa_id = str(qa_pair.get("id") or qa_pair.get("_id") or "default")
+                sources = [SourceDocument(
+                    url=f"qa://{qa_id}",
+                    title="Trained Q&A Response",
+                    content_preview=qa_pair["question"][:200],
+                    relevance_score=qa_score,
+                )]
+                confidence = min(0.98, qa_score + 0.05)
+
+                # Only increment count for real MongoDB QA docs
+                if qa_pair.get("_id") or (qa_pair.get("id") and not str(qa_pair["id"]).startswith("qa-tapupayla-overview-")):
+                    try:
+                        await mongodb.increment_qa_use_count(qa_id)
+                    except Exception as e:
+                        logger.debug(f"Could not increment QA count for {qa_id}: {e}")
+
+                await mongodb.save_message(session_id=session_id, role="user", content=message, site_id=site_id)
+                await mongodb.save_message(
+                    session_id=session_id,
+                    role="assistant",
+                    content=answer,
+                    sources=[s.dict() for s in sources],
+                    site_id=site_id,
                 )
 
                 return ChatResponse(
                     answer=answer,
                     sources=sources,
                     confidence=confidence,
-                    follow_up_questions=follow_ups,
-                    session_id=session_id
+                    follow_up_questions=[],
+                    session_id=session_id,
                 )
 
-            # 4. No Q&A match - use prefetched retrieval or fetch now
+            # No Q&A match - use prefetched retrieval or fetch now
             if retrieved_docs is None:
                 retrieved_docs = await self._retrieve_documents(
                     rewritten_query,
@@ -356,48 +345,61 @@ class RAGEngine:
                     site_id=site_id,
                 )
 
-            # 5. Grade documents for relevance
             relevant_docs = await self._grade_documents(rewritten_query, retrieved_docs)
-
-            # 6. Build context from relevant docs
             context, sources = self._build_context(relevant_docs)
 
-            # 7. Generate response
             answer = await self._generate_response(
                 question=message,
                 context=context,
                 history=history,
                 user_id=user_id,
-                site_name=site_name
+                site_name=site_name,
             )
 
-            # 8. Follow-up suggestions are disabled to avoid an extra LLM call.
-            follow_ups = []
+            # Fallback to live tapupayla.com search if documents didn't answer a TapuPayla query
+            if self._answer_looks_like_no_info(answer) or not relevant_docs:
+                if is_tapupayla_query(message):
+                    logger.info("Docs lacked answer for TapuPayla query; checking tapupayla.com fallback...")
+                    web_docs = await asyncio.to_thread(
+                        self.vector_store.search_tapupayla_website_fallback,
+                        message,
+                    )
+                    if web_docs:
+                        web_pairs = [(doc, 0.5) for doc in web_docs]
+                        web_context, web_sources = self._build_context(web_pairs)
+                        web_answer = await self._generate_response(
+                            question=message,
+                            context=web_context,
+                            history=history,
+                            user_id=user_id,
+                            site_name=site_name,
+                        )
+                        if not self._answer_looks_like_no_info(web_answer):
+                            answer = web_answer
+                            sources = web_sources
+                            relevant_docs = web_pairs
+                        else:
+                            answer = format_no_info_with_contact(message)
+                    else:
+                        answer = format_no_info_with_contact(message)
 
-            # 9. Calculate confidence
             confidence = self._calculate_confidence(relevant_docs)
 
-            # 10. Save messages to history
-            await mongodb.save_message(
-                session_id=session_id,
-                role="user",
-                content=message,
-                site_id=site_id
-            )
+            await mongodb.save_message(session_id=session_id, role="user", content=message, site_id=site_id)
             await mongodb.save_message(
                 session_id=session_id,
                 role="assistant",
                 content=answer,
                 sources=[s.dict() for s in sources],
-                site_id=site_id
+                site_id=site_id,
             )
 
             return ChatResponse(
                 answer=answer,
                 sources=sources,
                 confidence=confidence,
-                follow_up_questions=follow_ups,
-                session_id=session_id
+                follow_up_questions=[],
+                session_id=session_id,
             )
 
         except Exception as e:
@@ -448,9 +450,7 @@ class RAGEngine:
                 full_response += chunk
                 yield chunk
 
-            await mongodb.save_message(
-                session_id, "user", message, site_id=site_id
-            )
+            await mongodb.save_message(session_id, "user", message, site_id=site_id)
             await mongodb.save_message(
                 session_id,
                 "assistant",
@@ -466,16 +466,15 @@ class RAGEngine:
     async def _rewrite_query(
         self,
         query: str,
-        history: List[Dict]
+        history: List[Dict],
     ) -> str:
         """Rewrite query with conversation context."""
         if not history:
             return query
 
-        # Format history
         history_text = "\n".join([
             f"{m['role'].title()}: {m['content'][:200]}"
-            for m in history[-4:]  # Last 4 messages
+            for m in history[-4:]
         ])
 
         prompt = f"""Given the conversation history and the user's new question, rewrite the question to be a standalone search query that captures the full context.
@@ -491,7 +490,7 @@ Rewritten search query (just the query, no explanation):"""
             rewritten = await self.ollama.generate(
                 prompt,
                 temperature=0.3,
-                max_tokens=150
+                max_tokens=150,
             )
             return rewritten.strip() or query
         except Exception as e:
@@ -538,33 +537,27 @@ Rewritten search query (just the query, no explanation):"""
     async def _grade_documents(
         self,
         query: str,
-        docs: List[Tuple[Document, float]]
+        docs: List[Tuple[Document, float]],
     ) -> List[Tuple[Document, float]]:
         """Grade documents for relevance."""
         if not docs:
             return []
 
         graded = []
-
         for doc, score in docs:
-            # Simple relevance check based on score threshold
-            # Lower score = more relevant for Chroma
-            if score < 1.5:  # Threshold
+            if score < 1.5:
                 graded.append((doc, score))
             else:
-                # Check if any query terms appear in document
                 query_terms = set(query.lower().split())
                 doc_text = doc.page_content.lower()
-
                 overlap = sum(1 for term in query_terms if term in doc_text)
-                if overlap >= len(query_terms) * 0.3:  # 30% overlap
+                if overlap >= len(query_terms) * 0.3:
                     graded.append((doc, score))
-
         return graded
 
     def _build_context(
         self,
-        docs: List[Tuple[Document, float]]
+        docs: List[Tuple[Document, float]],
     ) -> Tuple[str, List[SourceDocument]]:
         """Build context string and source list from documents."""
         if not docs:
@@ -579,14 +572,14 @@ Rewritten search query (just the query, no explanation):"""
             body = _truncate_text(doc.page_content, chunk_limit)
             context_parts.append(f"\n{body}")
 
-            url = doc.metadata.get("url", "")
+            url = doc.metadata.get("url", "") or doc.metadata.get("source", "")
             if url and url not in seen_urls:
                 seen_urls.add(url)
                 sources.append(SourceDocument(
                     url=url,
-                    title=doc.metadata.get("title", "Unknown"),
+                    title=doc.metadata.get("title", "TapuPayla"),
                     content_preview=doc.page_content[:200] + "...",
-                    relevance_score=max(0, min(1, 1 - score / 2))
+                    relevance_score=max(0, min(1, 1 - score / 2)),
                 ))
 
         context = "\n\n---\n\n".join(context_parts)
@@ -596,9 +589,11 @@ Rewritten search query (just the query, no explanation):"""
         site_desc = site_name if site_name else "this website"
         return (
             f"You are the official assistant for {site_desc}. "
-            "Answer ONLY using the facts in [Reference Information]. "
-            "Do NOT use general knowledge or dictionary definitions when [Reference Information] lacks the answer. "
-            "If [Reference Information] is empty or does not contain the answer, say clearly that you don't have that specific information and offer to connect the user with support. "
+            "Answer using the facts in [Reference Information]. "
+            "If the user asks a general question like 'what is this' or 'tell me about it', "
+            "synthesize a helpful overview from whatever relevant details are present in [Reference Information]. "
+            "Only say you don't have the information if [Reference Information] is empty or completely unrelated. "
+            "Do NOT invent facts or use outside dictionary definitions. "
             "Always reply in the same language as the user's question."
         )
 
@@ -606,7 +601,7 @@ Rewritten search query (just the query, no explanation):"""
         self,
         question: str,
         context: str,
-        history: List[Dict]
+        history: List[Dict],
     ) -> str:
         """Build the full prompt with context and history."""
         history_text = ""
@@ -643,7 +638,7 @@ Rewritten search query (just the query, no explanation):"""
         context: str,
         history: List[Dict],
         user_id: str = None,
-        site_name: str = None
+        site_name: str = None,
     ) -> str:
         """Generate the response using the LLM."""
         prompt = self._build_prompt(question, context, history)
@@ -666,7 +661,7 @@ Rewritten search query (just the query, no explanation):"""
     async def _generate_follow_ups(
         self,
         question: str,
-        answer: str
+        answer: str,
     ) -> List[str]:
         """Generate follow-up question suggestions."""
         prompt = f"""Based on this Q&A, suggest 2-3 natural follow-up questions the user might ask.
@@ -680,7 +675,7 @@ Return only the questions, one per line, no numbering:"""
             response = await self.ollama.generate(
                 prompt,
                 temperature=0.7,
-                max_tokens=200
+                max_tokens=200,
             )
 
             lines = response.strip().split("\n")
@@ -697,7 +692,7 @@ Return only the questions, one per line, no numbering:"""
 
     def _calculate_confidence(
         self,
-        docs: List[Tuple[Document, float]]
+        docs: List[Tuple[Document, float]],
     ) -> float:
         """Calculate confidence score based on document relevance."""
         if not docs:
